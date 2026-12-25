@@ -12,10 +12,7 @@ const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY;
-const SPORTMONKS_API_KEY =
-    process.env.SPORTMONKS_API_KEY ||
-    process.env.SPORTMONKS_API_TOKEN;
-
+const SPORTMONKS_API_KEY = process.env.SPORTMONKS_API_KEY;
 const SPORTMONKS_BASE = 'https://cricket.sportmonks.com/api/v2.0';
 
 if (!process.env.DATABASE_URL) {
@@ -44,228 +41,130 @@ const io = new Server(server, {
 });
 
 app.use(express.json({ limit: '1mb' }));
+
+// Serve frontend files from public/
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Also support index.html in the repository root.
 app.get('/', (req, res) => {
-    res.sendFile(path.join(__dirname, 'index.html'), err => {
-        if (err && !res.headersSent) {
-            res.status(404).send('IPL Auction frontend not found.');
+    res.sendFile(path.join(__dirname, 'public', 'index.html'), err => {
+        if (err) {
+            res.sendFile(path.join(__dirname, 'index.html'), rootErr => {
+                if (rootErr) {
+                    res.status(404).send(
+                        'Frontend not found. Add index.html to the public folder.'
+                    );
+                }
+            });
         }
     });
 });
 
-// --------------------------------------------------
-// DATABASE INITIALIZATION AND MIGRATIONS
-// --------------------------------------------------
+// ---------------- DATABASE ----------------
 
 async function initializeDatabase() {
-    const client = await pool.connect();
+    // Create the tables if they do not already exist.
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS auction_state (
+            room_id TEXT,
+            state JSONB NOT NULL DEFAULT '{}',
+            updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
 
-    try {
-        await client.query('BEGIN');
+        CREATE TABLE IF NOT EXISTS auction_events (
+            id BIGSERIAL PRIMARY KEY,
+            room_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            details JSONB DEFAULT '{}',
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
 
-        // Create tables if they do not already exist.
-        await client.query(`
-            CREATE TABLE IF NOT EXISTS auction_state (
-                room_id TEXT,
-                state JSONB DEFAULT '{}',
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
+        CREATE TABLE IF NOT EXISTS auction_settings (
+            room_id TEXT PRIMARY KEY,
+            settings JSONB NOT NULL DEFAULT '{}',
+            updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
 
-            CREATE TABLE IF NOT EXISTS auction_events (
-                id BIGSERIAL PRIMARY KEY,
-                room_id TEXT,
-                event_type TEXT DEFAULT 'event',
-                details JSONB DEFAULT '{}',
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
+        CREATE TABLE IF NOT EXISTS teams (
+            id BIGSERIAL PRIMARY KEY,
+            room_id TEXT NOT NULL,
+            team_code TEXT NOT NULL,
+            team_name TEXT NOT NULL,
+            purse NUMERIC(12,2) NOT NULL DEFAULT 120,
+            UNIQUE(room_id, team_code)
+        );
 
-            CREATE TABLE IF NOT EXISTS auction_settings (
-                room_id TEXT,
-                settings JSONB DEFAULT '{}',
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
+        CREATE TABLE IF NOT EXISTS players (
+            id BIGSERIAL PRIMARY KEY,
+            sportmonks_id BIGINT UNIQUE,
+            name TEXT NOT NULL,
+            country TEXT,
+            image_url TEXT,
+            raw_json JSONB DEFAULT '{}',
+            updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
 
-            CREATE TABLE IF NOT EXISTS teams (
-                id BIGSERIAL PRIMARY KEY,
-                room_id TEXT,
-                team_code TEXT,
-                team_name TEXT,
-                purse NUMERIC(12,2) DEFAULT 120
-            );
+        CREATE TABLE IF NOT EXISTS player_seasons (
+            id BIGSERIAL PRIMARY KEY,
+            player_id BIGINT REFERENCES players(id) ON DELETE CASCADE,
+            season_year INTEGER NOT NULL,
+            team_name TEXT,
+            raw_json JSONB DEFAULT '{}',
+            UNIQUE(player_id, season_year, team_name)
+        );
 
-            CREATE TABLE IF NOT EXISTS players (
-                id BIGSERIAL PRIMARY KEY,
-                sportmonks_id BIGINT UNIQUE,
-                name TEXT,
-                country TEXT,
-                image_url TEXT,
-                raw_json JSONB DEFAULT '{}',
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
+        CREATE TABLE IF NOT EXISTS bids (
+            id BIGSERIAL PRIMARY KEY,
+            room_id TEXT NOT NULL,
+            player_id TEXT,
+            team_code TEXT NOT NULL,
+            amount NUMERIC(12,2) NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
 
-            CREATE TABLE IF NOT EXISTS player_seasons (
-                id BIGSERIAL PRIMARY KEY,
-                player_id BIGINT REFERENCES players(id) ON DELETE CASCADE,
-                season_year INTEGER,
-                team_name TEXT,
-                raw_json JSONB DEFAULT '{}'
-            );
+        CREATE TABLE IF NOT EXISTS squad (
+            id BIGSERIAL PRIMARY KEY,
+            room_id TEXT NOT NULL,
+            team_code TEXT NOT NULL,
+            player_id TEXT NOT NULL,
+            player_name TEXT NOT NULL,
+            sold_price NUMERIC(12,2) NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW(),
+            UNIQUE(room_id, player_id)
+        );
+    `);
 
-            CREATE TABLE IF NOT EXISTS bids (
-                id BIGSERIAL PRIMARY KEY,
-                room_id TEXT,
-                player_id TEXT,
-                team_code TEXT,
-                amount NUMERIC(12,2),
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
+    // Migration for installations where auction_state existed
+    // with an older schema that did not contain room_id.
+    await pool.query(`
+        ALTER TABLE auction_state
+        ADD COLUMN IF NOT EXISTS room_id TEXT;
 
-            CREATE TABLE IF NOT EXISTS squad (
-                id BIGSERIAL PRIMARY KEY,
-                room_id TEXT,
-                team_code TEXT,
-                player_id TEXT,
-                player_name TEXT,
-                sold_price NUMERIC(12,2),
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        `);
+        ALTER TABLE auction_state
+        ADD COLUMN IF NOT EXISTS state JSONB DEFAULT '{}';
 
-        // Add missing columns to older installations.
-        // CREATE TABLE IF NOT EXISTS alone does not do this.
-        const migrations = [
-            `ALTER TABLE auction_state ADD COLUMN IF NOT EXISTS room_id TEXT`,
-            `ALTER TABLE auction_state ADD COLUMN IF NOT EXISTS state JSONB DEFAULT '{}'`,
-            `ALTER TABLE auction_state ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`,
+        ALTER TABLE auction_state
+        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 
-            `ALTER TABLE auction_events ADD COLUMN IF NOT EXISTS room_id TEXT`,
-            `ALTER TABLE auction_events ADD COLUMN IF NOT EXISTS event_type TEXT DEFAULT 'event'`,
-            `ALTER TABLE auction_events ADD COLUMN IF NOT EXISTS details JSONB DEFAULT '{}'`,
-            `ALTER TABLE auction_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
+        CREATE UNIQUE INDEX IF NOT EXISTS auction_state_room_id_unique
+        ON auction_state(room_id);
+    `);
 
-            `ALTER TABLE auction_settings ADD COLUMN IF NOT EXISTS room_id TEXT`,
-            `ALTER TABLE auction_settings ADD COLUMN IF NOT EXISTS settings JSONB DEFAULT '{}'`,
-            `ALTER TABLE auction_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`,
+    await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_events_room
+        ON auction_events(room_id, created_at);
 
-            `ALTER TABLE teams ADD COLUMN IF NOT EXISTS room_id TEXT`,
-            `ALTER TABLE teams ADD COLUMN IF NOT EXISTS team_code TEXT`,
-            `ALTER TABLE teams ADD COLUMN IF NOT EXISTS team_name TEXT`,
-            `ALTER TABLE teams ADD COLUMN IF NOT EXISTS purse NUMERIC(12,2) DEFAULT 120`,
+        CREATE INDEX IF NOT EXISTS idx_bids_room
+        ON bids(room_id, created_at);
 
-            `ALTER TABLE players ADD COLUMN IF NOT EXISTS sportmonks_id BIGINT`,
-            `ALTER TABLE players ADD COLUMN IF NOT EXISTS name TEXT`,
-            `ALTER TABLE players ADD COLUMN IF NOT EXISTS country TEXT`,
-            `ALTER TABLE players ADD COLUMN IF NOT EXISTS image_url TEXT`,
-            `ALTER TABLE players ADD COLUMN IF NOT EXISTS raw_json JSONB DEFAULT '{}'`,
-            `ALTER TABLE players ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`,
+        CREATE INDEX IF NOT EXISTS idx_squad_room
+        ON squad(room_id, team_code);
+    `);
 
-            `ALTER TABLE player_seasons ADD COLUMN IF NOT EXISTS player_id BIGINT`,
-            `ALTER TABLE player_seasons ADD COLUMN IF NOT EXISTS season_year INTEGER`,
-            `ALTER TABLE player_seasons ADD COLUMN IF NOT EXISTS team_name TEXT`,
-            `ALTER TABLE player_seasons ADD COLUMN IF NOT EXISTS raw_json JSONB DEFAULT '{}'`,
-
-            `ALTER TABLE bids ADD COLUMN IF NOT EXISTS room_id TEXT`,
-            `ALTER TABLE bids ADD COLUMN IF NOT EXISTS player_id TEXT`,
-            `ALTER TABLE bids ADD COLUMN IF NOT EXISTS team_code TEXT`,
-            `ALTER TABLE bids ADD COLUMN IF NOT EXISTS amount NUMERIC(12,2)`,
-            `ALTER TABLE bids ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`,
-
-            `ALTER TABLE squad ADD COLUMN IF NOT EXISTS room_id TEXT`,
-            `ALTER TABLE squad ADD COLUMN IF NOT EXISTS team_code TEXT`,
-            `ALTER TABLE squad ADD COLUMN IF NOT EXISTS player_id TEXT`,
-            `ALTER TABLE squad ADD COLUMN IF NOT EXISTS player_name TEXT`,
-            `ALTER TABLE squad ADD COLUMN IF NOT EXISTS sold_price NUMERIC(12,2)`,
-            `ALTER TABLE squad ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()`
-        ];
-
-        for (const sql of migrations) {
-            await client.query(sql);
-        }
-
-        // Give old rows a distinct legacy room ID if room_id was absent.
-        // This avoids overwriting or deleting existing rows.
-        const tables = [
-            'auction_state',
-            'auction_events',
-            'auction_settings',
-            'teams',
-            'bids',
-            'squad'
-        ];
-
-        for (const table of tables) {
-            await client.query(`
-                UPDATE ${table}
-                SET room_id = 'legacy-' || ctid::text
-                WHERE room_id IS NULL
-            `);
-        }
-
-        // Fill missing JSON and timestamp values.
-        await client.query(`
-            UPDATE auction_state SET state = '{}'::jsonb WHERE state IS NULL;
-            UPDATE auction_state SET updated_at = NOW() WHERE updated_at IS NULL;
-
-            UPDATE auction_events SET event_type = 'event' WHERE event_type IS NULL;
-            UPDATE auction_events SET details = '{}'::jsonb WHERE details IS NULL;
-            UPDATE auction_events SET created_at = NOW() WHERE created_at IS NULL;
-
-            UPDATE auction_settings SET settings = '{}'::jsonb WHERE settings IS NULL;
-            UPDATE auction_settings SET updated_at = NOW() WHERE updated_at IS NULL;
-
-            UPDATE players SET raw_json = '{}'::jsonb WHERE raw_json IS NULL;
-            UPDATE players SET updated_at = NOW() WHERE updated_at IS NULL;
-
-            UPDATE player_seasons SET raw_json = '{}'::jsonb WHERE raw_json IS NULL;
-            UPDATE bids SET created_at = NOW() WHERE created_at IS NULL;
-            UPDATE squad SET created_at = NOW() WHERE created_at IS NULL;
-        `);
-
-        // Indexes are created only after missing columns are added.
-        await client.query(`
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_auction_state_room
-                ON auction_state(room_id);
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_auction_settings_room
-                ON auction_settings(room_id);
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_teams_room_code
-                ON teams(room_id, team_code);
-
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_players_sportmonks
-                ON players(sportmonks_id)
-                WHERE sportmonks_id IS NOT NULL;
-
-            CREATE INDEX IF NOT EXISTS idx_events_room
-                ON auction_events(room_id, created_at);
-
-            CREATE INDEX IF NOT EXISTS idx_bids_room
-                ON bids(room_id, created_at);
-
-            CREATE INDEX IF NOT EXISTS idx_squad_room
-                ON squad(room_id, team_code);
-
-            CREATE INDEX IF NOT EXISTS idx_players_name
-                ON players(name);
-        `);
-
-        await client.query('COMMIT');
-        console.log('PostgreSQL database migrations completed successfully.');
-
-    } catch (error) {
-        await client.query('ROLLBACK');
-        console.error('Database migration failed:', error);
-        throw error;
-    } finally {
-        client.release();
-    }
+    console.log('PostgreSQL database initialized successfully');
 }
 
-// --------------------------------------------------
-// HELPERS
-// --------------------------------------------------
+// ---------------- HELPERS ----------------
 
 function cleanRoom(value) {
     return String(value || 'default')
@@ -298,24 +197,14 @@ function isValidAmount(value) {
     return Number.isFinite(Number(value)) && Number(value) > 0;
 }
 
-function requireAdmin(req, res, next) {
-    const supplied = req.headers['x-admin-key'];
-
-    if (!supplied || supplied !== ADMIN_KEY) {
-        return res.status(401).json({ error: 'Unauthorized' });
-    }
-
-    next();
-}
-
 async function getState(room) {
     const result = await pool.query(
         'SELECT state FROM auction_state WHERE room_id = $1',
         [room]
     );
 
-    if (result.rows.length) {
-        return result.rows[0].state;
+    if (result.rows.length > 0) {
+        return result.rows[0].state || defaultState();
     }
 
     const state = defaultState();
@@ -327,13 +216,7 @@ async function getState(room) {
         [room, JSON.stringify(state)]
     );
 
-    // Read again in case another request created the room concurrently.
-    const saved = await pool.query(
-        'SELECT state FROM auction_state WHERE room_id = $1',
-        [room]
-    );
-
-    return saved.rows[0]?.state || state;
+    return state;
 }
 
 async function saveState(room, state) {
@@ -341,24 +224,24 @@ async function saveState(room, state) {
         `INSERT INTO auction_state(room_id, state, updated_at)
          VALUES($1, $2::jsonb, NOW())
          ON CONFLICT(room_id)
-         DO UPDATE SET state = EXCLUDED.state, updated_at = NOW()`,
+         DO UPDATE SET
+            state = EXCLUDED.state,
+            updated_at = NOW()`,
         [room, JSON.stringify(state)]
     );
 
     io.to(room).emit('state:update', state);
 }
 
-async function logEvent(room, type, details = {}) {
+async function logEvent(room, eventType, details = {}) {
     await pool.query(
         `INSERT INTO auction_events(room_id, event_type, details)
          VALUES($1, $2, $3::jsonb)`,
-        [room, type, JSON.stringify(details)]
+        [room, eventType, JSON.stringify(details)]
     );
 }
 
-// --------------------------------------------------
-// HEALTH AND DATABASE ROUTES
-// --------------------------------------------------
+// ---------------- HEALTH CHECKS ----------------
 
 app.get('/health', async (req, res) => {
     try {
@@ -366,13 +249,18 @@ app.get('/health', async (req, res) => {
 
         res.json({
             status: 'connected',
+            service: 'IPL Auction Server',
             database: 'PostgreSQL',
             sportmonksConfigured: Boolean(SPORTMONKS_API_KEY),
             serverTime: new Date().toISOString()
         });
     } catch (error) {
-        console.error('Health check failed:', error.message);
-        res.status(503).json({ status: 'database_error' });
+        console.error('Health check error:', error.message);
+
+        res.status(503).json({
+            status: 'database_error',
+            message: 'Database connection failed'
+        });
     }
 });
 
@@ -390,19 +278,18 @@ app.get('/api/db/tables', async (req, res) => {
             tables: result.rows.map(row => row.tablename)
         });
     } catch (error) {
-        console.error(error);
-        res.status(500).json({ error: 'Unable to read tables' });
+        console.error('Table check error:', error.message);
+        res.status(500).json({ error: 'Unable to read database tables' });
     }
 });
 
-// --------------------------------------------------
-// AUCTION REST ROUTES
-// --------------------------------------------------
+// ---------------- AUCTION REST API ----------------
 
 app.get('/api/auction/:room', async (req, res) => {
     try {
         const room = cleanRoom(req.params.room);
         const state = await getState(room);
+
         res.json({ ok: true, state });
     } catch (error) {
         console.error('Auction load error:', error.message);
@@ -425,31 +312,55 @@ app.get('/api/auction/:room/events', async (req, res) => {
 
         res.json({ events: result.rows });
     } catch (error) {
-        console.error('Events error:', error.message);
+        console.error('Event load error:', error.message);
         res.status(500).json({ error: 'Unable to load events' });
     }
 });
 
-// --------------------------------------------------
-// SPORTMONKS API
-// --------------------------------------------------
+// ---------------- PLAYERS API ----------------
 
+app.get('/api/players', async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT id, sportmonks_id, name, country, image_url
+             FROM players
+             ORDER BY name ASC
+             LIMIT 1000`
+        );
+
+        res.json({ players: result.rows });
+    } catch (error) {
+        console.error('Player load error:', error.message);
+        res.status(500).json({ error: 'Unable to load players' });
+    }
+});
+
+// ---------------- SPORTMONKS API ----------------
+
+// The API token is only used on the server.
+// Never place it in frontend JavaScript.
 async function sportmonksRequest(endpoint, params = {}) {
     if (!SPORTMONKS_API_KEY) {
-        const error = new Error('SportMonks API key is not configured');
+        const error = new Error('SPORTMONKS_API_KEY is not configured');
         error.status = 503;
         throw error;
     }
 
-    const allowed = ['leagues', 'seasons', 'teams', 'players'];
+    const allowedEndpoints = [
+        'leagues',
+        'seasons',
+        'teams',
+        'players'
+    ];
 
-    if (!allowed.includes(endpoint)) {
-        const error = new Error('Unsupported SportMonks endpoint');
+    if (!allowedEndpoints.includes(endpoint)) {
+        const error = new Error('Unsupported Sportmonks endpoint');
         error.status = 400;
         throw error;
     }
 
     const url = new URL(`${SPORTMONKS_BASE}/${endpoint}`);
+
     url.searchParams.set('api_token', SPORTMONKS_API_KEY);
 
     for (const [key, value] of Object.entries(params)) {
@@ -466,7 +377,9 @@ async function sportmonksRequest(endpoint, params = {}) {
     const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {
-        const error = new Error(`SportMonks HTTP ${response.status}`);
+        const error = new Error(
+            `Sportmonks returned HTTP ${response.status}`
+        );
         error.status = response.status;
         throw error;
     }
@@ -474,7 +387,6 @@ async function sportmonksRequest(endpoint, params = {}) {
     return data;
 }
 
-// API key remains server-side.
 app.get('/api/sportmonks/:endpoint', async (req, res) => {
     try {
         const data = await sportmonksRequest(
@@ -483,36 +395,38 @@ app.get('/api/sportmonks/:endpoint', async (req, res) => {
                 include: req.query.include,
                 'filter[name]': req.query.name,
                 'filter[league_id]': req.query.league_id,
-                'filter[season_id]': req.query.season_id,
-                page: req.query.page
+                'filter[season_id]': req.query.season_id
             }
         );
 
         res.json(data);
     } catch (error) {
-        console.error('SportMonks error:', error.message);
-        res.status(error.status || 502).json({ error: error.message });
+        console.error('Sportmonks error:', error.message);
+
+        res.status(error.status || 502).json({
+            error: error.message
+        });
     }
 });
 
-// Import players. This route requires the admin key.
-app.post('/api/sportmonks/import-players', requireAdmin, async (req, res) => {
+// Import players from the first Sportmonks response page.
+// This endpoint does not guarantee a complete IPL player database.
+app.post('/api/sportmonks/import-players', async (req, res) => {
     try {
         const data = await sportmonksRequest('players', {
-            include: 'career',
-            page: req.body.page || 1
+            include: 'career'
         });
 
         const players = Array.isArray(data.data) ? data.data : [];
         let imported = 0;
 
         for (const player of players) {
-            if (!player.id) continue;
+            if (!player.id || (!player.fullname && !player.firstname)) {
+                continue;
+            }
 
             const name = player.fullname ||
                 `${player.firstname || ''} ${player.lastname || ''}`.trim();
-
-            if (!name) continue;
 
             await pool.query(
                 `INSERT INTO players
@@ -540,34 +454,18 @@ app.post('/api/sportmonks/import-players', requireAdmin, async (req, res) => {
         res.json({
             ok: true,
             imported,
-            pagination: data.pagination || null,
-            message: 'This page of players was imported.'
+            message: 'Players imported into PostgreSQL'
         });
     } catch (error) {
         console.error('Player import error:', error.message);
-        res.status(error.status || 500).json({ error: error.message });
+
+        res.status(error.status || 500).json({
+            error: error.message
+        });
     }
 });
 
-app.get('/api/players', async (req, res) => {
-    try {
-        const result = await pool.query(
-            `SELECT id, sportmonks_id, name, country, image_url
-             FROM players
-             ORDER BY name ASC
-             LIMIT 1000`
-        );
-
-        res.json({ players: result.rows });
-    } catch (error) {
-        console.error('Player query error:', error.message);
-        res.status(500).json({ error: 'Unable to load players' });
-    }
-});
-
-// --------------------------------------------------
-// SOCKET.IO MULTIPLAYER
-// --------------------------------------------------
+// ---------------- SOCKET.IO MULTIPLAYER ----------------
 
 io.on('connection', socket => {
     console.log('Socket connected:', socket.id);
@@ -579,15 +477,17 @@ io.on('connection', socket => {
             const team = payload.team;
 
             if (!['admin', 'owner', 'team'].includes(role)) {
-                return callback?.({ ok: false, error: 'Invalid role' });
+                return callback?.({
+                    ok: false,
+                    error: 'Invalid role'
+                });
             }
 
             if (role === 'admin' && payload.adminKey !== ADMIN_KEY) {
-                return callback?.({ ok: false, error: 'Invalid admin key' });
-            }
-
-            if (role !== 'admin' && !team) {
-                return callback?.({ ok: false, error: 'Select a team' });
+                return callback?.({
+                    ok: false,
+                    error: 'Invalid admin key'
+                });
             }
 
             socket.data.room = room;
@@ -598,7 +498,208 @@ io.on('connection', socket => {
 
             const state = await getState(room);
 
-            callback?.({ ok: true, state });
+            callback?.({
+                ok: true,
+                state
+            });
+
         } catch (error) {
-            console.error('Room join error:', error.message);
-            callback?.({ ok: false, error: 'Unable
+            console.error('Join error:', error.message);
+
+            callback?.({
+                ok: false,
+                error: 'Unable to join room'
+            });
+        }
+    });
+
+    // Admin-only auction state updates.
+    socket.on('state:update', async (incoming, callback) => {
+        try {
+            const room = socket.data.room;
+
+            if (!room || socket.data.role !== 'admin') {
+                return callback?.({
+                    ok: false,
+                    error: 'Admin access required'
+                });
+            }
+
+            if (!incoming || typeof incoming !== 'object' ||
+                Array.isArray(incoming)) {
+                return callback?.({
+                    ok: false,
+                    error: 'Invalid auction state'
+                });
+            }
+
+            if (JSON.stringify(incoming).length > 500000) {
+                return callback?.({
+                    ok: false,
+                    error: 'Auction state is too large'
+                });
+            }
+
+            await saveState(room, incoming);
+
+            await logEvent(room, 'state_updated', {
+                admin: socket.id
+            });
+
+            callback?.({ ok: true });
+
+        } catch (error) {
+            console.error('State update error:', error.message);
+
+            callback?.({
+                ok: false,
+                error: 'Unable to update auction state'
+            });
+        }
+    });
+
+    // Team owners submit bids through server-side validation.
+    socket.on('bid:place', async (payload = {}, callback) => {
+        let client;
+
+        try {
+            const room = socket.data.room;
+            const team = socket.data.team;
+            const amount = Number(payload.amount);
+
+            if (!room || !['owner', 'team'].includes(socket.data.role)) {
+                return callback?.({
+                    ok: false,
+                    error: 'Not authorized'
+                });
+            }
+
+            if (!team || !isValidAmount(amount)) {
+                return callback?.({
+                    ok: false,
+                    error: 'Invalid team or bid'
+                });
+            }
+
+            client = await pool.connect();
+
+            await client.query('BEGIN');
+
+            const result = await client.query(
+                `SELECT state
+                 FROM auction_state
+                 WHERE room_id = $1
+                 FOR UPDATE`,
+                [room]
+            );
+
+            if (!result.rows.length) {
+                await client.query('ROLLBACK');
+
+                return callback?.({
+                    ok: false,
+                    error: 'Auction not found'
+                });
+            }
+
+            const state = result.rows[0].state || defaultState();
+
+            if (state.status !== 'live') {
+                await client.query('ROLLBACK');
+
+                return callback?.({
+                    ok: false,
+                    error: 'Bidding is not open'
+                });
+            }
+
+            const teamData = (state.teams || []).find(
+                t => String(t.code || t.id || t.name) === String(team)
+            );
+
+            if (!teamData) {
+                await client.query('ROLLBACK');
+
+                return callback?.({
+                    ok: false,
+                    error: 'Team not found'
+                });
+            }
+
+            const currentBid = Number(state.bid || 0);
+            const increment = Number(
+                state.settings?.bidIncrement || 0.25
+            );
+
+            if (amount < currentBid + increment) {
+                await client.query('ROLLBACK');
+
+                return callback?.({
+                    ok: false,
+                    error: `Minimum next bid is ${currentBid + increment}`
+                });
+            }
+
+            const purse = Number(
+                teamData.purse ??
+                teamData.remainingPurse ??
+                120
+            );
+
+            if (amount > purse) {
+                await client.query('ROLLBACK');
+
+                return callback?.({
+                    ok: false,
+                    error: 'Insufficient purse'
+                });
+            }
+
+            state.bid = amount;
+            state.leader = team;
+            state.lastBidAt = new Date().toISOString();
+
+            if (!Array.isArray(state.history)) {
+                state.history = [];
+            }
+
+            state.history.push({
+                type: 'bid',
+                team,
+                amount,
+                time: state.lastBidAt
+            });
+
+            await client.query(
+                `UPDATE auction_state
+                 SET state = $2::jsonb, updated_at = NOW()
+                 WHERE room_id = $1`,
+                [room, JSON.stringify(state)]
+            );
+
+            await client.query(
+                `INSERT INTO bids(room_id, player_id, team_code, amount)
+                 VALUES($1, $2, $3, $4)`,
+                [
+                    room,
+                    state.currentPlayer?.id
+                        ? String(state.currentPlayer.id)
+                        : String(state.idx),
+                    String(team),
+                    amount
+                ]
+            );
+
+            await client.query(
+                `INSERT INTO auction_events(room_id, event_type, details)
+                 VALUES($1, 'bid', $2::jsonb)`,
+                [room, JSON.stringify({ team, amount })]
+            );
+
+            await client.query('COMMIT');
+
+            io.to(room).emit('state:update', state);
+
+            callback?.({
+                ok: true,
+       
