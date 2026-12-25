@@ -1,705 +1,597 @@
 
-'use strict';
-
-const express = require('express');
-const http = require('http');
-const path = require('path');
-const { Pool } = require('pg');
-const { Server } = require('socket.io');
+const express = require("express");
+const http = require("http");
+const path = require("path");
+const { Pool } = require("pg");
+const { Server } = require("socket.io");
+require("dotenv").config();
 
 const app = express();
 const server = http.createServer(app);
 
+const io = new Server(server, {
+  cors: {
+    origin: "*",
+    methods: ["GET", "POST"]
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY;
 const SPORTMONKS_API_KEY = process.env.SPORTMONKS_API_KEY;
-const SPORTMONKS_BASE = 'https://cricket.sportmonks.com/api/v2.0';
+const SPORTMONKS_BASE = "https://cricket.sportmonks.com/api/v2.0";
 
 if (!process.env.DATABASE_URL) {
-    throw new Error('DATABASE_URL is missing in Render Environment Variables');
+  throw new Error("DATABASE_URL is missing");
 }
 
 if (!ADMIN_KEY) {
-    throw new Error('ADMIN_KEY is missing in Render Environment Variables');
+  throw new Error("ADMIN_KEY is missing");
 }
 
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: process.env.DATABASE_URL.includes('localhost')
-        ? false
-        : { rejectUnauthorized: false },
-    max: 10,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL.includes("localhost")
+    ? false
+    : { rejectUnauthorized: false }
 });
 
-const io = new Server(server, {
-    cors: {
-        origin: '*',
-        methods: ['GET', 'POST']
-    }
+app.use(express.json({ limit: "1mb" }));
+app.use(express.static(path.join(__dirname, "public")));
+
+app.get("/", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
 });
 
-app.use(express.json({ limit: '1mb' }));
-
-// Serve frontend files from public/
-app.use(express.static(path.join(__dirname, 'public')));
-
-// Also support index.html in the repository root.
-app.get('/', (req, res) => {
-    res.sendFile(path.join(__dirname, 'public', 'index.html'), err => {
-        if (err) {
-            res.sendFile(path.join(__dirname, 'index.html'), rootErr => {
-                if (rootErr) {
-                    res.status(404).send(
-                        'Frontend not found. Add index.html to the public folder.'
-                    );
-                }
-            });
-        }
-    });
-});
-
-// ---------------- DATABASE ----------------
-
-async function initializeDatabase() {
-    // Create the tables if they do not already exist.
-    await pool.query(`
-        CREATE TABLE IF NOT EXISTS auction_state (
-            room_id TEXT,
-            state JSONB NOT NULL DEFAULT '{}',
-            updated_at TIMESTAMPTZ DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS auction_events (
-            id BIGSERIAL PRIMARY KEY,
-            room_id TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            details JSONB DEFAULT '{}',
-            created_at TIMESTAMPTZ DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS auction_settings (
-            room_id TEXT PRIMARY KEY,
-            settings JSONB NOT NULL DEFAULT '{}',
-            updated_at TIMESTAMPTZ DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS teams (
-            id BIGSERIAL PRIMARY KEY,
-            room_id TEXT NOT NULL,
-            team_code TEXT NOT NULL,
-            team_name TEXT NOT NULL,
-            purse NUMERIC(12,2) NOT NULL DEFAULT 120,
-            UNIQUE(room_id, team_code)
-        );
-
-        CREATE TABLE IF NOT EXISTS players (
-            id BIGSERIAL PRIMARY KEY,
-            sportmonks_id BIGINT UNIQUE,
-            name TEXT NOT NULL,
-            country TEXT,
-            image_url TEXT,
-            raw_json JSONB DEFAULT '{}',
-            updated_at TIMESTAMPTZ DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS player_seasons (
-            id BIGSERIAL PRIMARY KEY,
-            player_id BIGINT REFERENCES players(id) ON DELETE CASCADE,
-            season_year INTEGER NOT NULL,
-            team_name TEXT,
-            raw_json JSONB DEFAULT '{}',
-            UNIQUE(player_id, season_year, team_name)
-        );
-
-        CREATE TABLE IF NOT EXISTS bids (
-            id BIGSERIAL PRIMARY KEY,
-            room_id TEXT NOT NULL,
-            player_id TEXT,
-            team_code TEXT NOT NULL,
-            amount NUMERIC(12,2) NOT NULL,
-            created_at TIMESTAMPTZ DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS squad (
-            id BIGSERIAL PRIMARY KEY,
-            room_id TEXT NOT NULL,
-            team_code TEXT NOT NULL,
-            player_id TEXT NOT NULL,
-            player_name TEXT NOT NULL,
-            sold_price NUMERIC(12,2) NOT NULL,
-            created_at TIMESTAMPTZ DEFAULT NOW(),
-            UNIQUE(room_id, player_id)
-        );
-    `);
-
-    // Migration for installations where auction_state existed
-    // with an older schema that did not contain room_id.
-    await pool.query(`
-        ALTER TABLE auction_state
-        ADD COLUMN IF NOT EXISTS room_id TEXT;
-
-        ALTER TABLE auction_state
-        ADD COLUMN IF NOT EXISTS state JSONB DEFAULT '{}';
-
-        ALTER TABLE auction_state
-        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
-
-        CREATE UNIQUE INDEX IF NOT EXISTS auction_state_room_id_unique
-        ON auction_state(room_id);
-    `);
-
-    await pool.query(`
-        CREATE INDEX IF NOT EXISTS idx_events_room
-        ON auction_events(room_id, created_at);
-
-        CREATE INDEX IF NOT EXISTS idx_bids_room
-        ON bids(room_id, created_at);
-
-        CREATE INDEX IF NOT EXISTS idx_squad_room
-        ON squad(room_id, team_code);
-    `);
-
-    console.log('PostgreSQL database initialized successfully');
-}
-
-// ---------------- HELPERS ----------------
-
-function cleanRoom(value) {
-    return String(value || 'default')
-        .trim()
-        .replace(/[^a-zA-Z0-9_-]/g, '')
-        .slice(0, 40) || 'default';
-}
+// --------------------------------------------------
+// DEFAULT AUCTION STATE
+// --------------------------------------------------
 
 function defaultState() {
-    return {
-        idx: 0,
-        bid: 2,
-        leader: null,
-        status: 'waiting',
-        currentPlayer: null,
-        players: [],
-        teams: [],
-        settings: {
-            budget: 120,
-            overseasLimit: 8,
-            squadSize: 25,
-            playerLimit: 100,
-            bidIncrement: 0.25
-        },
-        history: []
-    };
+  return {
+    idx: 0,
+    bid: 2,
+    leader: null,
+    phase: "waiting",
+    sold: {},
+    unsold: [],
+    budget: 120,
+    playerCount: 10,
+    overseasLimit: 8,
+    squadLimit: 25,
+    teams: [],
+    purses: {},
+    squads: {},
+    feed: ["Auction room created. Waiting for admin."]
+  };
 }
 
-function isValidAmount(value) {
-    return Number.isFinite(Number(value)) && Number(value) > 0;
+function normalizeState(input) {
+  const base = defaultState();
+
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return base;
+  }
+
+  return {
+    ...base,
+    ...input,
+    idx: Math.max(0, Number(input.idx) || 0),
+    bid: Math.max(0, Number(input.bid) || 0),
+    teams: Array.isArray(input.teams) ? input.teams : [],
+    purses:
+      input.purses && typeof input.purses === "object"
+        ? input.purses
+        : {},
+    squads:
+      input.squads && typeof input.squads === "object"
+        ? input.squads
+        : {},
+    sold:
+      input.sold && typeof input.sold === "object"
+        ? input.sold
+        : {},
+    unsold: Array.isArray(input.unsold) ? input.unsold : [],
+    feed: Array.isArray(input.feed) ? input.feed.slice(-100) : []
+  };
+}
+
+// --------------------------------------------------
+// DATABASE SETUP
+// --------------------------------------------------
+
+async function setupDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS auction_state (
+      room_id TEXT PRIMARY KEY,
+      state JSONB NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  await pool.query(`
+    ALTER TABLE auction_state
+    ADD COLUMN IF NOT EXISTS state JSONB
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS auction_events (
+      id BIGSERIAL PRIMARY KEY,
+      room_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      details JSONB,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS auction_bids (
+      id BIGSERIAL PRIMARY KEY,
+      room_id TEXT NOT NULL,
+      team TEXT NOT NULL,
+      amount NUMERIC NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  console.log("Database tables ready");
 }
 
 async function getState(room) {
-    const result = await pool.query(
-        'SELECT state FROM auction_state WHERE room_id = $1',
-        [room]
-    );
+  const result = await pool.query(
+    "SELECT state FROM auction_state WHERE room_id = $1",
+    [room]
+  );
 
-    if (result.rows.length > 0) {
-        return result.rows[0].state || defaultState();
-    }
+  if (result.rows.length > 0 && result.rows[0].state) {
+    return normalizeState(result.rows[0].state);
+  }
 
-    const state = defaultState();
+  const initial = defaultState();
 
-    await pool.query(
-        `INSERT INTO auction_state(room_id, state)
-         VALUES($1, $2::jsonb)
-         ON CONFLICT(room_id) DO NOTHING`,
-        [room, JSON.stringify(state)]
-    );
+  await pool.query(
+    `INSERT INTO auction_state (room_id, state)
+     VALUES ($1, $2::jsonb)
+     ON CONFLICT (room_id) DO NOTHING`,
+    [room, JSON.stringify(initial)]
+  );
 
-    return state;
+  return initial;
 }
 
 async function saveState(room, state) {
-    await pool.query(
-        `INSERT INTO auction_state(room_id, state, updated_at)
-         VALUES($1, $2::jsonb, NOW())
-         ON CONFLICT(room_id)
-         DO UPDATE SET
-            state = EXCLUDED.state,
-            updated_at = NOW()`,
-        [room, JSON.stringify(state)]
-    );
+  const cleanState = normalizeState(state);
 
-    io.to(room).emit('state:update', state);
+  await pool.query(
+    `INSERT INTO auction_state (room_id, state, updated_at)
+     VALUES ($1, $2::jsonb, NOW())
+     ON CONFLICT (room_id)
+     DO UPDATE SET
+       state = EXCLUDED.state,
+       updated_at = NOW()`,
+    [room, JSON.stringify(cleanState)]
+  );
+
+  io.to(room).emit("state:update", cleanState);
+
+  return cleanState;
 }
 
-async function logEvent(room, eventType, details = {}) {
-    await pool.query(
-        `INSERT INTO auction_events(room_id, event_type, details)
-         VALUES($1, $2, $3::jsonb)`,
-        [room, eventType, JSON.stringify(details)]
-    );
+async function addEvent(room, type, details) {
+  await pool.query(
+    `INSERT INTO auction_events (room_id, event_type, details)
+     VALUES ($1, $2, $3::jsonb)`,
+    [room, type, JSON.stringify(details || {})]
+  );
 }
 
-// ---------------- HEALTH CHECKS ----------------
+// --------------------------------------------------
+// BASIC API ROUTES
+// --------------------------------------------------
 
-app.get('/health', async (req, res) => {
-    try {
-        await pool.query('SELECT 1');
-
-        res.json({
-            status: 'connected',
-            service: 'IPL Auction Server',
-            database: 'PostgreSQL',
-            sportmonksConfigured: Boolean(SPORTMONKS_API_KEY),
-            serverTime: new Date().toISOString()
-        });
-    } catch (error) {
-        console.error('Health check error:', error.message);
-
-        res.status(503).json({
-            status: 'database_error',
-            message: 'Database connection failed'
-        });
-    }
+app.get("/health", (req, res) => {
+  res.json({
+    ok: true,
+    message: "IPL Auction server is running"
+  });
 });
 
-app.get('/api/db/tables', async (req, res) => {
-    try {
-        const result = await pool.query(`
-            SELECT tablename
-            FROM pg_tables
-            WHERE schemaname = 'public'
-            ORDER BY tablename
-        `);
+app.get("/api/db/tables", async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+      ORDER BY table_name
+    `);
 
-        res.json({
-            status: 'ok',
-            tables: result.rows.map(row => row.tablename)
-        });
-    } catch (error) {
-        console.error('Table check error:', error.message);
-        res.status(500).json({ error: 'Unable to read database tables' });
-    }
+    res.json(result.rows.map(row => row.table_name));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
 
-// ---------------- AUCTION REST API ----------------
+app.get("/api/auction/:room", async (req, res) => {
+  try {
+    const room = String(req.params.room).trim();
 
-app.get('/api/auction/:room', async (req, res) => {
-    try {
-        const room = cleanRoom(req.params.room);
-        const state = await getState(room);
-
-        res.json({ ok: true, state });
-    } catch (error) {
-        console.error('Auction load error:', error.message);
-        res.status(500).json({ error: 'Unable to load auction' });
+    if (!room) {
+      return res.status(400).json({ error: "Room is required" });
     }
+
+    const state = await getState(room);
+    res.json(state);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Could not load auction" });
+  }
 });
 
-app.get('/api/auction/:room/events', async (req, res) => {
-    try {
-        const room = cleanRoom(req.params.room);
+app.get("/api/auction/:room/events", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT event_type, details, created_at
+       FROM auction_events
+       WHERE room_id = $1
+       ORDER BY id DESC
+       LIMIT 100`,
+      [req.params.room]
+    );
 
-        const result = await pool.query(
-            `SELECT id, event_type, details, created_at
-             FROM auction_events
-             WHERE room_id = $1
-             ORDER BY id DESC
-             LIMIT 100`,
-            [room]
-        );
-
-        res.json({ events: result.rows });
-    } catch (error) {
-        console.error('Event load error:', error.message);
-        res.status(500).json({ error: 'Unable to load events' });
-    }
+    res.json(result.rows);
+  } catch (error) {
+    res.status(500).json({ error: "Could not load events" });
+  }
 });
 
-// ---------------- PLAYERS API ----------------
-
-app.get('/api/players', async (req, res) => {
-    try {
-        const result = await pool.query(
-            `SELECT id, sportmonks_id, name, country, image_url
-             FROM players
-             ORDER BY name ASC
-             LIMIT 1000`
-        );
-
-        res.json({ players: result.rows });
-    } catch (error) {
-        console.error('Player load error:', error.message);
-        res.status(500).json({ error: 'Unable to load players' });
-    }
+app.get("/api/players", async (req, res) => {
+  res.json({
+    players: [],
+    message: "Use the Sportmonks import endpoint to load player data."
+  });
 });
 
-// ---------------- SPORTMONKS API ----------------
+// --------------------------------------------------
+// SPORTMONKS API
+// API KEY STAYS ON THE SERVER
+// --------------------------------------------------
 
-// The API token is only used on the server.
-// Never place it in frontend JavaScript.
-async function sportmonksRequest(endpoint, params = {}) {
+app.get("/api/sportmonks/:endpoint", async (req, res) => {
+  try {
     if (!SPORTMONKS_API_KEY) {
-        const error = new Error('SPORTMONKS_API_KEY is not configured');
-        error.status = 503;
-        throw error;
+      return res.status(503).json({
+        error: "SPORTMONKS_API_KEY is not configured on the server"
+      });
     }
 
-    const allowedEndpoints = [
-        'leagues',
-        'seasons',
-        'teams',
-        'players'
-    ];
+    const allowed = ["leagues", "seasons", "teams", "players"];
+    const endpoint = req.params.endpoint;
 
-    if (!allowedEndpoints.includes(endpoint)) {
-        const error = new Error('Unsupported Sportmonks endpoint');
-        error.status = 400;
-        throw error;
+    if (!allowed.includes(endpoint)) {
+      return res.status(400).json({ error: "Invalid endpoint" });
     }
 
     const url = new URL(`${SPORTMONKS_BASE}/${endpoint}`);
 
-    url.searchParams.set('api_token', SPORTMONKS_API_KEY);
+    url.searchParams.set("api_token", SPORTMONKS_API_KEY);
 
-    for (const [key, value] of Object.entries(params)) {
-        if (value !== undefined && value !== null && String(value).length) {
-            url.searchParams.set(key, String(value));
-        }
+    for (const key of ["include", "filter", "per_page", "page"]) {
+      if (req.query[key]) {
+        url.searchParams.set(key, String(req.query[key]));
+      }
     }
 
     const response = await fetch(url, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(20000)
     });
 
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json();
 
     if (!response.ok) {
-        const error = new Error(
-            `Sportmonks returned HTTP ${response.status}`
-        );
-        error.status = response.status;
-        throw error;
+      return res.status(response.status).json({
+        error: "Sportmonks request failed",
+        details: data
+      });
     }
 
-    return data;
+    res.json(data);
+  } catch (error) {
+    console.error("Sportmonks error:", error);
+    res.status(500).json({
+      error: "Could not connect to Sportmonks"
+    });
+  }
+});
+
+// --------------------------------------------------
+// SOCKET.IO CONNECTION
+// --------------------------------------------------
+
+io.on("connection", socket => {
+  console.log("Client connected:", socket.id);
+
+  socket.on("room:join", async (data = {}, callback) => {
+    try {
+      const room = String(data.room || "").trim();
+      const role = String(data.role || "").trim();
+      const team = String(data.team || "").trim();
+
+      if (!room || room.length > 50) {
+        return callback?.({
+          ok: false,
+          message: "Invalid room code"
+        });
+      }
+
+      if (!["admin", "owner", "team"].includes(role)) {
+        return callback?.({
+          ok: false,
+          message: "Invalid role"
+        });
+      }
+
+      if (role === "admin" && data.adminKey !== ADMIN_KEY) {
+        return callback?.({
+          ok: false,
+          message: "Incorrect admin key"
+        });
+      }
+
+      const state = await getState(room);
+
+      if (role !== "admin" && team) {
+        if (
+          Array.isArray(state.teams) &&
+          state.teams.length > 0 &&
+          !state.teams.includes(team)
+        ) {
+          return callback?.({
+            ok: false,
+            message: "This team is not participating"
+          });
+        }
+      }
+
+      socket.join(room);
+
+      socket.data.room = room;
+      socket.data.role = role;
+      socket.data.team = team;
+
+      callback?.({
+        ok: true,
+        state
+      });
+
+      console.log(`${role} joined room ${room}`);
+    } catch (error) {
+      console.error("Join error:", error);
+      callback?.({
+        ok: false,
+        message: "Could not join auction room"
+      });
+    }
+  });
+
+  // ------------------------------------------------
+  // ADMIN STATE UPDATE
+  // Only authenticated admin can update auction state.
+  // ------------------------------------------------
+
+  socket.on("state:update", async (incomingState, callback) => {
+    try {
+      const room = socket.data.room;
+
+      if (!room || socket.data.role !== "admin") {
+        return callback?.({
+          ok: false,
+          message: "Only the admin can update auction state"
+        });
+      }
+
+      if (!incomingState || typeof incomingState !== "object") {
+        return callback?.({
+          ok: false,
+          message: "Invalid auction state"
+        });
+      }
+
+      if (JSON.stringify(incomingState).length > 500000) {
+        return callback?.({
+          ok: false,
+          message: "Auction state is too large"
+        });
+      }
+
+      const cleanState = normalizeState(incomingState);
+
+      await saveState(room, cleanState);
+      await addEvent(room, "state:update", {
+        phase: cleanState.phase,
+        idx: cleanState.idx
+      });
+
+      callback?.({ ok: true });
+    } catch (error) {
+      console.error("State update error:", error);
+      callback?.({
+        ok: false,
+        message: "Could not save auction state"
+      });
+    }
+  });
+
+  // ------------------------------------------------
+  // TEAM BID
+  // Bid is validated and saved by the server.
+  // ------------------------------------------------
+
+  socket.on("bid:place", async (data = {}, callback) => {
+    const room = socket.data.room;
+    const team = socket.data.team;
+
+    if (!room || !["owner", "team"].includes(socket.data.role)) {
+      return callback?.({
+        ok: false,
+        message: "Only team owners can bid"
+      });
+    }
+
+    const amount = Number(data.amount);
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return callback?.({
+        ok: false,
+        message: "Invalid bid amount"
+      });
+    }
+
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      const result = await client.query(
+        `SELECT state
+         FROM auction_state
+         WHERE room_id = $1
+         FOR UPDATE`,
+        [room]
+      );
+
+      if (!result.rows.length) {
+        await client.query("ROLLBACK");
+        return callback?.({
+          ok: false,
+          message: "Auction room not found"
+        });
+      }
+
+      const state = normalizeState(result.rows[0].state);
+
+      if (state.phase !== "bidding") {
+        await client.query("ROLLBACK");
+        return callback?.({
+          ok: false,
+          message: "Bidding is not currently open"
+        });
+      }
+
+      if (!team || !state.teams.includes(team)) {
+        await client.query("ROLLBACK");
+        return callback?.({
+          ok: false,
+          message: "Your team is not participating"
+        });
+      }
+
+      const purse = Number(state.purses[team] ?? state.budget ?? 120);
+      const squad = Array.isArray(state.squads[team])
+        ? state.squads[team]
+        : [];
+
+      const squadLimit = Number(state.squadLimit || 25);
+      const increment = Number(state.bidIncrement || 0.5);
+      const currentBid = Number(state.bid || 0);
+      const minimumBid = currentBid + increment;
+
+      if (squad.length >= squadLimit) {
+        await client.query("ROLLBACK");
+        return callback?.({
+          ok: false,
+          message: "Your squad is full"
+        });
+      }
+
+      if (amount < minimumBid) {
+        await client.query("ROLLBACK");
+        return callback?.({
+          ok: false,
+          message: `Minimum next bid is ${minimumBid.toFixed(2)} Cr`
+        });
+      }
+
+      if (amount > purse) {
+        await client.query("ROLLBACK");
+        return callback?.({
+          ok: false,
+          message: "Insufficient purse"
+        });
+      }
+
+      state.bid = amount;
+      state.leader = team;
+
+      state.feed = Array.isArray(state.feed) ? state.feed : [];
+      state.feed.unshift(
+        `${team} bid ₹${amount.toFixed(2)} Cr`
+      );
+      state.feed = state.feed.slice(0, 100);
+
+      await client.query(
+        `UPDATE auction_state
+         SET state = $2::jsonb, updated_at = NOW()
+         WHERE room_id = $1`,
+        [room, JSON.stringify(state)]
+      );
+
+      await client.query(
+        `INSERT INTO auction_bids (room_id, team, amount)
+         VALUES ($1, $2, $3)`,
+        [room, team, amount]
+      );
+
+      await client.query(
+        `INSERT INTO auction_events (room_id, event_type, details)
+         VALUES ($1, $2, $3::jsonb)`,
+        [
+          room,
+          "bid:place",
+          JSON.stringify({ team, amount })
+        ]
+      );
+
+      await client.query("COMMIT");
+
+      io.to(room).emit("state:update", state);
+
+      callback?.({
+        ok: true,
+        state
+      });
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      console.error("Bid error:", error);
+
+      callback?.({
+        ok: false,
+        message: "Bid could not be processed"
+      });
+    } finally {
+      client.release();
+    }
+  });
+
+  socket.on("disconnect", () => {
+    console.log("Client disconnected:", socket.id);
+  });
+});
+
+// --------------------------------------------------
+// START SERVER
+// --------------------------------------------------
+
+async function startServer() {
+  try {
+    await setupDatabase();
+
+    server.listen(PORT, () => {
+      console.log(`IPL Auction server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("Server startup failed:", error);
+    process.exit(1);
+  }
 }
 
-app.get('/api/sportmonks/:endpoint', async (req, res) => {
-    try {
-        const data = await sportmonksRequest(
-            req.params.endpoint,
-            {
-                include: req.query.include,
-                'filter[name]': req.query.name,
-                'filter[league_id]': req.query.league_id,
-                'filter[season_id]': req.query.season_id
-            }
-        );
-
-        res.json(data);
-    } catch (error) {
-        console.error('Sportmonks error:', error.message);
-
-        res.status(error.status || 502).json({
-            error: error.message
-        });
-    }
-});
-
-// Import players from the first Sportmonks response page.
-// This endpoint does not guarantee a complete IPL player database.
-app.post('/api/sportmonks/import-players', async (req, res) => {
-    try {
-        const data = await sportmonksRequest('players', {
-            include: 'career'
-        });
-
-        const players = Array.isArray(data.data) ? data.data : [];
-        let imported = 0;
-
-        for (const player of players) {
-            if (!player.id || (!player.fullname && !player.firstname)) {
-                continue;
-            }
-
-            const name = player.fullname ||
-                `${player.firstname || ''} ${player.lastname || ''}`.trim();
-
-            await pool.query(
-                `INSERT INTO players
-                    (sportmonks_id, name, country, image_url, raw_json, updated_at)
-                 VALUES($1, $2, $3, $4, $5::jsonb, NOW())
-                 ON CONFLICT(sportmonks_id)
-                 DO UPDATE SET
-                    name = EXCLUDED.name,
-                    country = EXCLUDED.country,
-                    image_url = EXCLUDED.image_url,
-                    raw_json = EXCLUDED.raw_json,
-                    updated_at = NOW()`,
-                [
-                    player.id,
-                    name,
-                    player.country_id ? String(player.country_id) : null,
-                    player.image_path || null,
-                    JSON.stringify(player)
-                ]
-            );
-
-            imported++;
-        }
-
-        res.json({
-            ok: true,
-            imported,
-            message: 'Players imported into PostgreSQL'
-        });
-    } catch (error) {
-        console.error('Player import error:', error.message);
-
-        res.status(error.status || 500).json({
-            error: error.message
-        });
-    }
-});
-
-// ---------------- SOCKET.IO MULTIPLAYER ----------------
-
-io.on('connection', socket => {
-    console.log('Socket connected:', socket.id);
-
-    socket.on('room:join', async (payload = {}, callback) => {
-        try {
-            const room = cleanRoom(payload.room);
-            const role = payload.role;
-            const team = payload.team;
-
-            if (!['admin', 'owner', 'team'].includes(role)) {
-                return callback?.({
-                    ok: false,
-                    error: 'Invalid role'
-                });
-            }
-
-            if (role === 'admin' && payload.adminKey !== ADMIN_KEY) {
-                return callback?.({
-                    ok: false,
-                    error: 'Invalid admin key'
-                });
-            }
-
-            socket.data.room = room;
-            socket.data.role = role;
-            socket.data.team = team || null;
-
-            socket.join(room);
-
-            const state = await getState(room);
-
-            callback?.({
-                ok: true,
-                state
-            });
-
-        } catch (error) {
-            console.error('Join error:', error.message);
-
-            callback?.({
-                ok: false,
-                error: 'Unable to join room'
-            });
-        }
-    });
-
-    // Admin-only auction state updates.
-    socket.on('state:update', async (incoming, callback) => {
-        try {
-            const room = socket.data.room;
-
-            if (!room || socket.data.role !== 'admin') {
-                return callback?.({
-                    ok: false,
-                    error: 'Admin access required'
-                });
-            }
-
-            if (!incoming || typeof incoming !== 'object' ||
-                Array.isArray(incoming)) {
-                return callback?.({
-                    ok: false,
-                    error: 'Invalid auction state'
-                });
-            }
-
-            if (JSON.stringify(incoming).length > 500000) {
-                return callback?.({
-                    ok: false,
-                    error: 'Auction state is too large'
-                });
-            }
-
-            await saveState(room, incoming);
-
-            await logEvent(room, 'state_updated', {
-                admin: socket.id
-            });
-
-            callback?.({ ok: true });
-
-        } catch (error) {
-            console.error('State update error:', error.message);
-
-            callback?.({
-                ok: false,
-                error: 'Unable to update auction state'
-            });
-        }
-    });
-
-    // Team owners submit bids through server-side validation.
-    socket.on('bid:place', async (payload = {}, callback) => {
-        let client;
-
-        try {
-            const room = socket.data.room;
-            const team = socket.data.team;
-            const amount = Number(payload.amount);
-
-            if (!room || !['owner', 'team'].includes(socket.data.role)) {
-                return callback?.({
-                    ok: false,
-                    error: 'Not authorized'
-                });
-            }
-
-            if (!team || !isValidAmount(amount)) {
-                return callback?.({
-                    ok: false,
-                    error: 'Invalid team or bid'
-                });
-            }
-
-            client = await pool.connect();
-
-            await client.query('BEGIN');
-
-            const result = await client.query(
-                `SELECT state
-                 FROM auction_state
-                 WHERE room_id = $1
-                 FOR UPDATE`,
-                [room]
-            );
-
-            if (!result.rows.length) {
-                await client.query('ROLLBACK');
-
-                return callback?.({
-                    ok: false,
-                    error: 'Auction not found'
-                });
-            }
-
-            const state = result.rows[0].state || defaultState();
-
-            if (state.status !== 'live') {
-                await client.query('ROLLBACK');
-
-                return callback?.({
-                    ok: false,
-                    error: 'Bidding is not open'
-                });
-            }
-
-            const teamData = (state.teams || []).find(
-                t => String(t.code || t.id || t.name) === String(team)
-            );
-
-            if (!teamData) {
-                await client.query('ROLLBACK');
-
-                return callback?.({
-                    ok: false,
-                    error: 'Team not found'
-                });
-            }
-
-            const currentBid = Number(state.bid || 0);
-            const increment = Number(
-                state.settings?.bidIncrement || 0.25
-            );
-
-            if (amount < currentBid + increment) {
-                await client.query('ROLLBACK');
-
-                return callback?.({
-                    ok: false,
-                    error: `Minimum next bid is ${currentBid + increment}`
-                });
-            }
-
-            const purse = Number(
-                teamData.purse ??
-                teamData.remainingPurse ??
-                120
-            );
-
-            if (amount > purse) {
-                await client.query('ROLLBACK');
-
-                return callback?.({
-                    ok: false,
-                    error: 'Insufficient purse'
-                });
-            }
-
-            state.bid = amount;
-            state.leader = team;
-            state.lastBidAt = new Date().toISOString();
-
-            if (!Array.isArray(state.history)) {
-                state.history = [];
-            }
-
-            state.history.push({
-                type: 'bid',
-                team,
-                amount,
-                time: state.lastBidAt
-            });
-
-            await client.query(
-                `UPDATE auction_state
-                 SET state = $2::jsonb, updated_at = NOW()
-                 WHERE room_id = $1`,
-                [room, JSON.stringify(state)]
-            );
-
-            await client.query(
-                `INSERT INTO bids(room_id, player_id, team_code, amount)
-                 VALUES($1, $2, $3, $4)`,
-                [
-                    room,
-                    state.currentPlayer?.id
-                        ? String(state.currentPlayer.id)
-                        : String(state.idx),
-                    String(team),
-                    amount
-                ]
-            );
-
-            await client.query(
-                `INSERT INTO auction_events(room_id, event_type, details)
-                 VALUES($1, 'bid', $2::jsonb)`,
-                [room, JSON.stringify({ team, amount })]
-            );
-
-            await client.query('COMMIT');
-
-            io.to(room).emit('state:update', state);
-
-            callback?.({
-                ok: true,
-       
+startServer();
