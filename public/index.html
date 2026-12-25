@@ -735,3 +735,252 @@ function nextPlayer() {
   }
 
   state.idx = nextIndex
+  
+  state.phase = "waiting";
+  state.leader = null;
+  state.bid = Number(currentPlayer()?.base || 0);
+
+  sendAdminState("Moved to next player.");
+}
+
+function applySettings() {
+  if (!isAdmin()) return;
+
+  const budget = Number($("budgetInput").value);
+  const playerCount = Number($("playerCountInput").value);
+  const overseasLimit = Number($("overseasInput").value);
+  const squadLimit = Number($("squadInput").value);
+  const bidIncrement = Number($("incrementInput").value);
+
+  if (budget <= 0 || !Number.isFinite(budget)) {
+    return showMessage("Enter a valid team budget.");
+  }
+
+  if (playerCount < 1 || playerCount > demoPlayers.length) {
+    return showMessage(
+      `The current demo pool contains only ${demoPlayers.length} players.`
+    );
+  }
+
+  if (overseasLimit < 0 || overseasLimit > 8) {
+    return showMessage("Overseas limit must be between 0 and 8.");
+  }
+
+  if (squadLimit < 1 || squadLimit > 30) {
+    return showMessage("Squad size must be between 1 and 30.");
+  }
+
+  if (bidIncrement <= 0 || !Number.isFinite(bidIncrement)) {
+    return showMessage("Enter a valid bid increment.");
+  }
+
+  const selectedTeams = [
+    ...document.querySelectorAll("#teamSelection input:checked")
+  ].map(input => input.value);
+
+  if (!selectedTeams.length) {
+    return showMessage("Select at least one franchise.");
+  }
+
+  if (state.idx > 0 || state.phase !== "waiting") {
+    return showMessage("Settings can only be changed before the auction starts.");
+  }
+
+  state.budget = budget;
+  state.playerCount = playerCount;
+  state.overseasLimit = overseasLimit;
+  state.squadLimit = squadLimit;
+  state.bidIncrement = bidIncrement;
+  state.teams = selectedTeams;
+
+  franchises.forEach(team => {
+    if (state.purses[team] === undefined || !state.squads[team]) {
+      state.purses[team] = budget;
+      state.squads[team] = [];
+    }
+
+    if (!state.squads[team].length) {
+      state.purses[team] = budget;
+    }
+  });
+
+  sendAdminState("Auction settings saved.");
+}
+
+function resetAuction() {
+  if (!isAdmin()) return;
+
+  if (!confirm("Reset this auction room? All current auction progress will be cleared.")) {
+    return;
+  }
+
+  state = initialState();
+  sendAdminState("Auction has been reset.");
+}
+
+// --------------------------------------------------
+// DISPLAY
+// --------------------------------------------------
+
+function isAdmin() {
+  return role === "admin";
+}
+
+function render() {
+  if (!state) return;
+
+  const player = currentPlayer();
+  const maxPlayers = Math.min(
+    Number(state.playerCount || demoPlayers.length),
+    demoPlayers.length
+  );
+
+  $("phaseLabel").textContent = String(state.phase || "waiting").toUpperCase();
+  $("playerCounter").textContent = `${Math.min(state.idx + 1, maxPlayers)} / ${maxPlayers}`;
+  $("highestBid").textContent = `₹${Number(state.bid || 0).toFixed(2)} Cr`;
+  $("leadingTeam").textContent = state.leader || "—";
+  $("bidDisplay").textContent = `₹${Number(state.bid || 0).toFixed(2)} Cr`;
+
+  if (player && state.idx < maxPlayers) {
+    $("playerDetails").innerHTML = `
+      <div class="player-name">${escapeHtml(player.name)}</div>
+      <p class="muted">${escapeHtml(player.role)} · ${escapeHtml(player.country)}</p>
+      <span class="tag">Base: ₹${player.base} Cr</span>
+      <span class="tag">${player.overseas ? "Overseas" : "Indian"}</span>
+      <span class="tag">${escapeHtml(state.phase)}</span>
+      ${state.sold[player.id] ? `<p class="success">Sold to ${escapeHtml(state.sold[player.id])}</p>` : ""}
+      ${state.unsold.includes(player.id) ? `<p class="warning">Unsold</p>` : ""}
+    `;
+  } else {
+    $("playerDetails").innerHTML =
+      `<h3>${state.phase === "complete" ? "Auction completed" : "No player available"}</h3>`;
+  }
+
+  const isBidding = state.phase === "bidding";
+  $("bidControls").classList.toggle("hidden", isAdmin());
+
+  const nextAmount = Number(state.bid || 0) + Number(state.bidIncrement || 0.5);
+  const myPurse = Number(state.purses[myTeam] ?? state.budget);
+  const mySquad = state.squads[myTeam] || [];
+
+  $("bidButton").disabled =
+    !isBidding ||
+    isAdmin() ||
+    !state.teams.includes(myTeam) ||
+    nextAmount > myPurse ||
+    mySquad.length >= Number(state.squadLimit);
+
+  $("bidButton").textContent = `Bid ₹${nextAmount.toFixed(2)} Cr`;
+
+  if (!isBidding) {
+    $("bidHelp").textContent = "Bidding is currently closed.";
+  } else if (!state.teams.includes(myTeam) && !isAdmin()) {
+    $("bidHelp").textContent = "Your franchise is not participating.";
+  } else {
+    $("bidHelp").textContent = `Minimum next bid: ₹${nextAmount.toFixed(2)} Cr`;
+  }
+
+  renderTeams();
+  renderFeed();
+  renderMyTeam();
+}
+
+function renderTeams() {
+  $("teamList").innerHTML = state.teams.map(team => {
+    const purse = Number(state.purses[team] ?? state.budget);
+    const squad = state.squads[team] || [];
+
+    return `
+      <li>
+        <div class="team-row">
+          <strong>${escapeHtml(team)}</strong>
+          <span>₹${purse.toFixed(2)} Cr</span>
+        </div>
+        <div class="muted" style="margin-top:5px">
+          ${squad.length} players · ${squad.filter(p => p.overseas).length} overseas
+        </div>
+      </li>
+    `;
+  }).join("");
+}
+
+function renderFeed() {
+  const feed = Array.isArray(state.feed) ? state.feed : [];
+
+  $("activityFeed").innerHTML = feed.length
+    ? feed.slice(0, 25).map(item =>
+        `<li>${escapeHtml(String(item))}</li>`
+      ).join("")
+    : `<li class="muted">No activity yet.</li>`;
+}
+
+function renderMyTeam() {
+  if (isAdmin()) {
+    $("myTeamDetails").innerHTML = "You are logged in as the auction admin.";
+    return;
+  }
+
+  const squad = state.squads[myTeam] || [];
+  const purse = Number(state.purses[myTeam] ?? state.budget);
+
+  $("myTeamDetails").innerHTML = `
+    <h3>${escapeHtml(myTeam)} — ${escapeHtml(franchiseNames[myTeam])}</h3>
+    <div class="grid">
+      <div class="stat">
+        <span class="muted">Remaining purse</span>
+        <strong>₹${purse.toFixed(2)} Cr</strong>
+      </div>
+      <div class="stat">
+        <span class="muted">Squad size</span>
+        <strong>${squad.length}/${state.squadLimit}</strong>
+      </div>
+    </div>
+    <hr>
+    <strong>Players bought</strong>
+    ${
+      squad.length
+        ? `<ul class="team-list">${squad.map(p =>
+            `<li>${escapeHtml(p.name)} — ₹${Number(p.price).toFixed(2)} Cr</li>`
+          ).join("")}</ul>`
+        : `<p class="muted">No players purchased yet.</p>`
+    }
+    <hr>
+    <button class="secondary" onclick="clearTeamLock()">Reset team lock on this browser</button>
+  `;
+}
+
+// --------------------------------------------------
+// SETTINGS UI
+// --------------------------------------------------
+
+function renderTeamSelection() {
+  $("teamSelection").innerHTML = franchises.map(team => `
+    <label class="team-option">
+      <input type="checkbox" value="${team}" checked>
+      <span>${team}</span>
+    </label>
+  `).join("");
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#039;"
+  })[char]);
+}
+
+// --------------------------------------------------
+// INITIAL PAGE SETUP
+// --------------------------------------------------
+
+populateTeams();
+renderTeamSelection();
+toggleLoginFields();
+
+</script>
+</body>
+</html>
+
