@@ -1,10 +1,20 @@
+
 {
   "name": "ipl-auction-live",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Real-time multiplayer IPL auction demo",
+  "description": "IPL Auction - Real-time multiplayer platform",
   "main": "server.js",
-  "scripts": {"start":"node server.js"},
-  "dependencies": {"express":"^4.21.2", "socket.io":"^4.8.1"},
-  "engines": {"node": ">=18"}
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1",
+    "pg": "^8.13.1",
+    "dotenv": "^16.4.7"
+  },
+  "engines": {
+    "node": ">=18"
+  }
 }
