@@ -3,7 +3,9 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-const { testDatabase } = require('./db');
+const fs = require('fs');
+
+const { pool, testDatabase } = require('./db');
 
 const app = express();
 const server = http.createServer(app);
@@ -22,12 +24,12 @@ const ADMIN_KEY = process.env.ADMIN_KEY;
 
 const rooms = new Map();
 
-// Serve homepage
+// Homepage
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-// Server health check
+// Server health
 app.get('/health', (req, res) => {
     res.json({
         status: 'OK',
@@ -35,7 +37,7 @@ app.get('/health', (req, res) => {
     });
 });
 
-// PostgreSQL health check
+// Database health
 app.get('/health/db', async (req, res) => {
     try {
         const result = await testDatabase();
@@ -49,8 +51,30 @@ app.get('/health/db', async (req, res) => {
         console.error('Database error:', error.message);
 
         res.status(500).json({
-            status: 'disconnected',
-            error: 'Database connection failed'
+            status: 'disconnected'
+        });
+    }
+});
+
+// Database table verification
+app.get('/health/tables', async (req, res) => {
+    try {
+        const result = await pool.query(`
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = 'public'
+            ORDER BY table_name
+        `);
+
+        res.json({
+            status: 'OK',
+            tables: result.rows.map(row => row.table_name)
+        });
+    } catch (error) {
+        console.error(error.message);
+
+        res.status(500).json({
+            status: 'error'
         });
     }
 });
@@ -62,16 +86,11 @@ function cleanRoom(s) {
         .slice(0, 40);
 }
 
-// Socket.IO multiplayer
+// Multiplayer connection
 io.on('connection', socket => {
 
     socket.on('room:join', (data = {}, cb) => {
-        const {
-            room,
-            role,
-            team,
-            adminKey
-        } = data;
+        const { room, role, team, adminKey } = data;
 
         const key = cleanRoom(room);
 
@@ -89,8 +108,10 @@ io.on('connection', socket => {
             });
         }
 
-        if (role === 'admin' &&
-            (!ADMIN_KEY || adminKey !== ADMIN_KEY)) {
+        if (
+            role === 'admin' &&
+            (!ADMIN_KEY || adminKey !== ADMIN_KEY)
+        ) {
             return cb?.({
                 ok: false,
                 error: 'Invalid admin key'
@@ -122,8 +143,6 @@ io.on('connection', socket => {
         const room = socket.data.room;
 
         if (!room || !rooms.has(room)) return;
-
-        // Only admins can update state
         if (socket.data.role !== 'admin') return;
 
         if (!incoming || typeof incoming !== 'object') return;
@@ -134,22 +153,38 @@ io.on('connection', socket => {
     });
 
     socket.on('disconnect', () => {
-        console.log('Client disconnected:', socket.id);
+        console.log('Disconnected:', socket.id);
     });
 });
 
-// Error handler
-app.use((err, req, res, next) => {
-    console.error(err);
-    res.status(500).json({
-        error: 'Internal server error'
-    });
-});
+// Initialize database before starting server
+async function startServer() {
+    try {
+        const sql = fs.readFileSync(
+            path.join(__dirname, 'database.sql'),
+            'utf8'
+        );
 
-// Start server
-server.listen(PORT, () => {
-    console.log(
-        `IPL Auction server running on port ${PORT}`
-    );
-});
+        await pool.query(sql);
+
+        console.log('PostgreSQL tables initialized');
+
+        server.listen(PORT, () => {
+            console.log(
+                `IPL Auction server running on port ${PORT}`
+            );
+        });
+
+    } catch (error) {
+        console.error(
+            'Server startup failed:',
+            error.message
+        );
+
+        process.exit(1);
+    }
+}
+
+startServer();
+
 
