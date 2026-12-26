@@ -98,11 +98,13 @@ function normalizeState(input) {
 
 // --------------------------------------------------
 // DATABASE SETUP
+// Dedicated tables for this live auction application.
+// Existing tables are not deleted or modified.
 // --------------------------------------------------
 
 async function setupDatabase() {
   await pool.query(`
-    CREATE TABLE IF NOT EXISTS auction_state (
+    CREATE TABLE IF NOT EXISTS ipl_live_state (
       room_id TEXT PRIMARY KEY,
       state JSONB NOT NULL,
       updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -110,12 +112,7 @@ async function setupDatabase() {
   `);
 
   await pool.query(`
-    ALTER TABLE auction_state
-    ADD COLUMN IF NOT EXISTS state JSONB
-  `);
-
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS auction_events (
+    CREATE TABLE IF NOT EXISTS ipl_live_events (
       id BIGSERIAL PRIMARY KEY,
       room_id TEXT NOT NULL,
       event_type TEXT NOT NULL,
@@ -125,7 +122,7 @@ async function setupDatabase() {
   `);
 
   await pool.query(`
-    CREATE TABLE IF NOT EXISTS auction_bids (
+    CREATE TABLE IF NOT EXISTS ipl_live_bids (
       id BIGSERIAL PRIMARY KEY,
       room_id TEXT NOT NULL,
       team TEXT NOT NULL,
@@ -134,12 +131,51 @@ async function setupDatabase() {
     )
   `);
 
-  console.log("Database tables ready");
+  // Safely migrate old auction state only if its
+  // existing table has the required columns.
+  // Never alter or delete the old table.
+
+  const oldColumns = await pool.query(`
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'auction_state'
+  `);
+
+  const columnNames = oldColumns.rows.map(row => row.column_name);
+
+  if (
+    columnNames.includes("room_id") &&
+    columnNames.includes("state")
+  ) {
+    await pool.query(`
+      INSERT INTO ipl_live_state (room_id, state)
+      SELECT room_id, state
+      FROM auction_state
+      WHERE room_id IS NOT NULL
+        AND state IS NOT NULL
+      ON CONFLICT (room_id) DO NOTHING
+    `);
+
+    console.log("Compatible old auction state checked.");
+  } else {
+    console.log(
+      "Old auction_state schema is different. Existing data preserved; new live state will be created."
+    );
+  }
+
+  console.log("IPL live database tables ready.");
 }
+
+// --------------------------------------------------
+// DATABASE STATE FUNCTIONS
+// --------------------------------------------------
 
 async function getState(room) {
   const result = await pool.query(
-    "SELECT state FROM auction_state WHERE room_id = $1",
+    `SELECT state
+     FROM ipl_live_state
+     WHERE room_id = $1`,
     [room]
   );
 
@@ -150,20 +186,31 @@ async function getState(room) {
   const initial = defaultState();
 
   await pool.query(
-    `INSERT INTO auction_state (room_id, state)
+    `INSERT INTO ipl_live_state (room_id, state)
      VALUES ($1, $2::jsonb)
      ON CONFLICT (room_id) DO NOTHING`,
     [room, JSON.stringify(initial)]
   );
 
-  return initial;
+  // Read again in case another client created the room
+  // at the same time.
+  const saved = await pool.query(
+    `SELECT state
+     FROM ipl_live_state
+     WHERE room_id = $1`,
+    [room]
+  );
+
+  return saved.rows.length
+    ? normalizeState(saved.rows[0].state)
+    : initial;
 }
 
 async function saveState(room, state) {
   const cleanState = normalizeState(state);
 
   await pool.query(
-    `INSERT INTO auction_state (room_id, state, updated_at)
+    `INSERT INTO ipl_live_state (room_id, state, updated_at)
      VALUES ($1, $2::jsonb, NOW())
      ON CONFLICT (room_id)
      DO UPDATE SET
@@ -179,7 +226,7 @@ async function saveState(room, state) {
 
 async function addEvent(room, type, details) {
   await pool.query(
-    `INSERT INTO auction_events (room_id, event_type, details)
+    `INSERT INTO ipl_live_events (room_id, event_type, details)
      VALUES ($1, $2, $3::jsonb)`,
     [room, type, JSON.stringify(details || {})]
   );
@@ -207,13 +254,14 @@ app.get("/api/db/tables", async (req, res) => {
 
     res.json(result.rows.map(row => row.table_name));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error("Database table error:", error);
+    res.status(500).json({ error: "Could not list tables" });
   }
 });
 
 app.get("/api/auction/:room", async (req, res) => {
   try {
-    const room = String(req.params.room).trim();
+    const room = String(req.params.room || "").trim();
 
     if (!room) {
       return res.status(400).json({ error: "Room is required" });
@@ -222,7 +270,7 @@ app.get("/api/auction/:room", async (req, res) => {
     const state = await getState(room);
     res.json(state);
   } catch (error) {
-    console.error(error);
+    console.error("Load auction error:", error);
     res.status(500).json({ error: "Could not load auction" });
   }
 });
@@ -231,7 +279,7 @@ app.get("/api/auction/:room/events", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT event_type, details, created_at
-       FROM auction_events
+       FROM ipl_live_events
        WHERE room_id = $1
        ORDER BY id DESC
        LIMIT 100`,
@@ -240,15 +288,31 @@ app.get("/api/auction/:room/events", async (req, res) => {
 
     res.json(result.rows);
   } catch (error) {
+    console.error("Load events error:", error);
     res.status(500).json({ error: "Could not load events" });
   }
 });
 
 app.get("/api/players", async (req, res) => {
-  res.json({
-    players: [],
-    message: "Use the Sportmonks import endpoint to load player data."
-  });
+  try {
+    const result = await pool.query(`
+      SELECT *
+      FROM players
+      LIMIT 500
+    `);
+
+    res.json({
+      players: result.rows
+    });
+  } catch (error) {
+    // The players table may have a different schema.
+    console.error("Players query error:", error.message);
+
+    res.json({
+      players: [],
+      message: "Player data is not available through this route yet."
+    });
+  }
 });
 
 // --------------------------------------------------
@@ -297,6 +361,7 @@ app.get("/api/sportmonks/:endpoint", async (req, res) => {
     res.json(data);
   } catch (error) {
     console.error("Sportmonks error:", error);
+
     res.status(500).json({
       error: "Could not connect to Sportmonks"
     });
@@ -366,6 +431,7 @@ io.on("connection", socket => {
       console.log(`${role} joined room ${room}`);
     } catch (error) {
       console.error("Join error:", error);
+
       callback?.({
         ok: false,
         message: "Could not join auction room"
@@ -375,7 +441,6 @@ io.on("connection", socket => {
 
   // ------------------------------------------------
   // ADMIN STATE UPDATE
-  // Only authenticated admin can update auction state.
   // ------------------------------------------------
 
   socket.on("state:update", async (incomingState, callback) => {
@@ -406,6 +471,7 @@ io.on("connection", socket => {
       const cleanState = normalizeState(incomingState);
 
       await saveState(room, cleanState);
+
       await addEvent(room, "state:update", {
         phase: cleanState.phase,
         idx: cleanState.idx
@@ -414,6 +480,7 @@ io.on("connection", socket => {
       callback?.({ ok: true });
     } catch (error) {
       console.error("State update error:", error);
+
       callback?.({
         ok: false,
         message: "Could not save auction state"
@@ -422,8 +489,7 @@ io.on("connection", socket => {
   });
 
   // ------------------------------------------------
-  // TEAM BID
-  // Bid is validated and saved by the server.
+  // TEAM BIDDING
   // ------------------------------------------------
 
   socket.on("bid:place", async (data = {}, callback) => {
@@ -446,14 +512,16 @@ io.on("connection", socket => {
       });
     }
 
-    const client = await pool.connect();
+    let client;
 
     try {
+      client = await pool.connect();
+
       await client.query("BEGIN");
 
       const result = await client.query(
         `SELECT state
-         FROM auction_state
+         FROM ipl_live_state
          WHERE room_id = $1
          FOR UPDATE`,
         [room]
@@ -461,6 +529,7 @@ io.on("connection", socket => {
 
       if (!result.rows.length) {
         await client.query("ROLLBACK");
+
         return callback?.({
           ok: false,
           message: "Auction room not found"
@@ -471,6 +540,7 @@ io.on("connection", socket => {
 
       if (state.phase !== "bidding") {
         await client.query("ROLLBACK");
+
         return callback?.({
           ok: false,
           message: "Bidding is not currently open"
@@ -479,6 +549,7 @@ io.on("connection", socket => {
 
       if (!team || !state.teams.includes(team)) {
         await client.query("ROLLBACK");
+
         return callback?.({
           ok: false,
           message: "Your team is not participating"
@@ -486,6 +557,7 @@ io.on("connection", socket => {
       }
 
       const purse = Number(state.purses[team] ?? state.budget ?? 120);
+
       const squad = Array.isArray(state.squads[team])
         ? state.squads[team]
         : [];
@@ -497,6 +569,7 @@ io.on("connection", socket => {
 
       if (squad.length >= squadLimit) {
         await client.query("ROLLBACK");
+
         return callback?.({
           ok: false,
           message: "Your squad is full"
@@ -505,6 +578,7 @@ io.on("connection", socket => {
 
       if (amount < minimumBid) {
         await client.query("ROLLBACK");
+
         return callback?.({
           ok: false,
           message: `Minimum next bid is ${minimumBid.toFixed(2)} Cr`
@@ -513,6 +587,7 @@ io.on("connection", socket => {
 
       if (amount > purse) {
         await client.query("ROLLBACK");
+
         return callback?.({
           ok: false,
           message: "Insufficient purse"
@@ -523,26 +598,28 @@ io.on("connection", socket => {
       state.leader = team;
 
       state.feed = Array.isArray(state.feed) ? state.feed : [];
+
       state.feed.unshift(
         `${team} bid ₹${amount.toFixed(2)} Cr`
       );
+
       state.feed = state.feed.slice(0, 100);
 
       await client.query(
-        `UPDATE auction_state
+        `UPDATE ipl_live_state
          SET state = $2::jsonb, updated_at = NOW()
          WHERE room_id = $1`,
         [room, JSON.stringify(state)]
       );
 
       await client.query(
-        `INSERT INTO auction_bids (room_id, team, amount)
+        `INSERT INTO ipl_live_bids (room_id, team, amount)
          VALUES ($1, $2, $3)`,
         [room, team, amount]
       );
 
       await client.query(
-        `INSERT INTO auction_events (room_id, event_type, details)
+        `INSERT INTO ipl_live_events (room_id, event_type, details)
          VALUES ($1, $2, $3::jsonb)`,
         [
           room,
@@ -560,7 +637,10 @@ io.on("connection", socket => {
         state
       });
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
+      if (client) {
+        await client.query("ROLLBACK").catch(() => {});
+      }
+
       console.error("Bid error:", error);
 
       callback?.({
@@ -568,7 +648,9 @@ io.on("connection", socket => {
         message: "Bid could not be processed"
       });
     } finally {
-      client.release();
+      if (client) {
+        client.release();
+      }
     }
   });
 
